@@ -1,87 +1,150 @@
-# NFC Component
+# nfcal
 
-This component provides the NFC foundation for the project.
-
-Its goal is to offer a reusable NFC layer that can be used by different applications such as card reading, device discovery, tag interaction, testing tools, or future emulation features. The component is designed to keep the hardware-specific details separated from the higher-level NFC logic, making it easier to extend, maintain, and reuse across the system.
+NFC component for ESP32 based on `RFAL` (ST) with `ST25R3916` as the RF frontend.
+This component abstracts the platform layer (`pltf`), integrates RFAL protocols, and exposes transceiver access over I2C.
 
 ## Purpose
 
-- Provide a common NFC base for the project.
-- Support reader-oriented workflows such as polling, detection, and interaction with nearby NFC devices.
-- Serve as a scalable base for future features such as advanced protocol handling, testing utilities, and emulation-oriented modes.
-- Keep the design modular so platform details, low-level radio handling, and higher-level NFC behaviour remain cleanly separated.
-
-## Design Goals
-
-- **Reusable**: intended to be shared by multiple applications and interfaces.
-- **Modular**: structured to isolate platform integration, transceiver control, and NFC protocol logic.
-- **Portable**: designed so hardware-specific adaptation stays contained.
-- **Maintainable**: clear separation of responsibilities makes future changes safer.
-- **Extensible**: suitable as a base for adding more NFC capabilities over time.
+- Provide a reusable NFC Reader/Listen stack for applications (`poom_nfc`, CLI, etc.).
+- Keep a clear split between:
+  - `pltf`: ESP32 GPIO/IRQ/timer/locks.
+  - `st25`: ST25R3916 chip driver.
+  - `rfal`: higher-level NFC protocols and state machine.
 
 ## Structure
 
 ```text
-components/nfc
+third-party/nfcal
 ├── CMakeLists.txt
 ├── include/
-│   ├── pltf/
-│   ├── st25/
-│   └── rfal/
+│   ├── pltf/      # ESP32 platform API
+│   ├── st25/      # ST25R3916 headers
+│   └── rfal/      # RFAL headers
 └── src/
-    ├── pltf/
-    ├── st25/
-    └── rfal/
-````
+    ├── pltf/      # ESP32 implementation (GPIO/IRQ/timer)
+    ├── st25/      # ST25R3916 driver implementation
+    └── rfal/      # RFAL protocol implementation
+```
 
-## High-Level Architecture
+## Dependencies (CMake)
 
-The component is organized into three main layers:
+Defined in `third-party/nfcal/CMakeLists.txt`:
 
-* **Platform layer**
-  Handles board and system integration such as timing, interrupts, synchronization, and hardware access glue.
+- `driver`
+- `esp_timer`
+- `i2c`
+- `esp_driver_gpio`
 
-* **Transceiver layer**
-  Provides the interface to the NFC frontend and manages low-level radio operations.
+Public defines:
 
-* **Protocol layer**
-  Builds the higher-level NFC behaviour required for discovery, activation, and communication.
+- `RFAL_USE_I2C=1`
+- `ST25R3916=1`
 
-This separation allows applications to use NFC features without depending directly on low-level details.
+I2C note:
 
-## What This Component Enables
+- The NFC component uses an external I2C provider (`i2c`).
+- `st25r3916_com.c` does not call `i2c` directly; it uses platform macros (`platformI2CTx`, `platformI2CRx`, `platformI2CStart`) from `rfal_platform.h`.
+- Those platform macros are the layer that maps into the external `i2c` implementation.
 
-This component is intended to support workflows such as:
+## Architecture
 
-* discovering nearby NFC devices,
-* activating and interacting with tags or cards,
-* building CLI or application-level NFC tools,
-* serving as the base for reader mode,
-* preparing the path for future listen/emulation capabilities.
+```mermaid
+flowchart LR
+    A[App / CLI / poom_nfc] --> B[RFAL NFC API]
+    B --> C[RFAL Protocols<br/>nfca/nfcb/nfcf/nfcv/isodep/t1t/t2t/t4t]
+    C --> D[rfal_rfst25r3916.c]
+    D --> E[st25r3916*.c]
+    E --> H[rfal_platform.h]
+    H --> F[i2c]
+    F --> G[ST25R3916 HW]
 
-## Reader-Oriented Flow
+    B -. platform macros .-> H
+    H --> I[pltf_gpio.c]
+    H --> J[pltf_timer.c]
+    I --> K[GPIO + IRQ ISR]
+    J --> L[esp_timer]
+```
 
-At a high level, the component is designed to support a flow like this:
+## Reader Flow (scan/poll)
 
-1. Initialize the NFC subsystem.
-2. Start polling for nearby devices.
-3. Detect and identify available targets.
-4. Activate the selected target.
-5. Exchange data with the device.
-6. Stop or return to idle.
+```mermaid
+sequenceDiagram
+    participant APP as App/CLI
+    participant RFAL as rfalNfc*
+    participant PLTF as pltf_gpio + pltf_timer
+    participant ST25 as st25r3916 + com
+    participant TAG as NFC Tag
 
-## Future Direction
+    APP->>RFAL: init + discover()
+    RFAL->>PLTF: init GPIO/IRQ/timers
+    RFAL->>ST25: configure RF + start poll
+    ST25->>TAG: REQA / polling frames
+    TAG-->>ST25: ATQA/UID/SAK/ATS...
+    ST25-->>RFAL: RX data + IRQ events
+    RFAL-->>APP: device list + activation result
+```
 
-The component is meant to grow into a general NFC subsystem for the project, not just a single-purpose driver.
-That means it can later serve as the base for:
+## Listen/Emulation Flow (base)
 
-* richer application-level NFC features,
-* diagnostic and debugging tools,
-* protocol experimentation,
-* listen/emulation modes,
-* broader support for different NFC use cases.
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Configure: set mode/UID/params
+    Configure --> StartListen: enable listen mode
+    StartListen --> WaitingReader: RF field detect
+    WaitingReader --> AntiCollision: REQA/WUPA + SEL
+    AntiCollision --> Activated: card selected
+    Activated --> DataExchange: APDU / frame exchange
+    DataExchange --> Activated
+    Activated --> Stop: stop emulation
+    Stop --> Idle
+```
 
-## Summary
+## Platform API (ESP32)
 
-In short, this component is the NFC backbone of the project: a modular and reusable base intended to make NFC features easier to integrate, expand, and maintain over time.
+Headers:
 
+- `include/pltf/pltf_gpio.h`
+- `include/pltf/pltf_timer.h`
+
+Main functions:
+
+- GPIO/IRQ:
+  - `pltf_gpio_init()`
+  - `pltf_gpio_interrupt_init()`
+  - `pltf_gpio_read_pin()`
+  - `pltf_gpio_set()`
+  - `pltf_gpio_clear()`
+  - `pltf_protect_interrupt_status()`
+  - `pltf_unprotect_interrupt_status()`
+  - `pltf_protect_worker()`
+  - `pltf_unprotect_worker()`
+- Timer:
+  - `pltf_timer_get_sys_tick_ms()`
+  - `pltf_timer_create()`
+  - `pltf_timer_is_expired()`
+  - `pltf_timer_destroy()`
+
+## Active RFAL Configuration in This Project
+
+From `include/rfal/rfal_platform.h`:
+
+- Poll technologies enabled: NFC-A/B/F/V.
+- `T4T` enabled.
+- `ISO-DEP` poll/listen enabled.
+- `NFC-DEP` disabled.
+- Chip transport: I2C.
+
+## Integration Notes
+
+- IRQ initialization uses `ST25R_INT_PIN` (platform/board macro).
+- Concurrent access is guarded with mutexes (`worker` and `irq status`).
+- `pltf_gpio.c` and `pltf_timer.c` logs are gated by `#ifdef DEBUG`.
+- I2C is routed through platform macros but implemented by the external `i2c` component.
+
+## Quick Validation Checklist
+
+1. Verify I2C wiring and IRQ pin.
+2. Confirm `ST25R_INT_PIN` and LED pin macros in board headers.
+3. Build `__idf_nfc` and `__idf_nfc_read`.
+4. Test app flow: `nfc-core-start` -> `nfc-scan-run` -> `nfc-core-stop`.
